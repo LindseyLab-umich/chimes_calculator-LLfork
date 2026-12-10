@@ -19,6 +19,10 @@
 #include<cmath>
 #include<map>
 #include<array>
+#ifdef CHIMES_PATH
+#include<cstdint>
+#include<cstring>
+#endif
 
 #define pi 3.14159265359
 
@@ -204,6 +208,161 @@ inline void chimes3BTmp::resize(int poly_order)
     if ( Tnd_jk.size() < poly_order + 1 ) 
         Tnd_jk.resize(poly_order+1) ;   
 }
+
+#ifdef CHIMES_PATH
+
+// =============================================================================================
+// Helper classes of the PathChIMES evaluation
+// =============================================================================================
+// Four small data holders used by the path_* members of chimesFF:
+//
+//   chimesPathVariants       which (pair type, inner cutoff, outer cutoff) combinations exist, and
+//                           which one each slot of each cluster type uses
+//   chimesPathCache          the basis values and derivatives of every pair, one entry per
+//                           combination above
+//   chimesCSFTree<M>        the coefficients of one cluster type as a prefix tree (M = 3 or 6)
+//   chimesPathAlignedBuffer  a 64-byte aligned array for the dense tensors of the reuse kernels
+//
+// An overview of the method, the notation and a worked example of a tree are at the start of
+// the PathChIMES section of chimesFF.cpp.
+// =============================================================================================
+// Storage for the PathChIMES evaluation (pair_style chimesFF pathchimes), see chimesFF::path_init.
+
+// The two atoms (positions in the cluster) of each slot: ij ik jk (3-body), ij ik il jk jl kl (4-body)
+
+const int chimes_path_slot_atoms_3b[3][2] = {{0,1},{0,2},{1,2}};
+const int chimes_path_slot_atoms_4b[6][2] = {{0,1},{0,2},{0,3},{1,2},{1,3},{2,3}};
+
+// What the tree-sweep entry points look up for one cluster key (see chimesFF::path_cluster_view)
+
+class chimesPathCache;
+
+struct chimesPathClusterView
+{
+    int                     npairs;           // 3 or 6
+    int                     clu_idx;          // Parameter-file cluster type, -1 if the type is excluded
+    int                     norder;           // Polynomials per pair (order + 1)
+    const chimesPathCache * cache;            // Pair cache of this body order
+    const vector<int>     * slot_variant;     // [slot] cutoff variant
+    const vector<int>     * mapped_pair_idx;  // [slot] parameter-file column (tree level); null if excluded
+};
+
+// A cutoff variant is a (pair type, inner cutoff, outer cutoff) combination used by some slot of some
+// 3- or 4-body cluster type. The Chebyshev polynomials depend on the cutoffs through the Morse
+// transformation, so a pair needs one cached polynomial vector per variant of its pair type.
+
+class chimesPathVariants
+{
+public:
+    inline chimesPathVariants() ;
+    inline int get(int pair_typ, double inner_cutoff, double outer_cutoff) ;  // Returns the variant index, adding the variant if it is new
+
+    int                     order;         // 3- or 4-body polynomial order
+    vector<vector<double> > cutoff;        // [variant][2] inner and outer cutoff
+    vector<int>             pair_type;     // [variant] ChIMES pair type index
+    vector<vector<int> >    by_pair_type;  // [pair type] indices of the variants of that pair type
+    vector<vector<int> >    slot_variant;  // [cluster type key][slot] variant index; -1 for excluded cluster types
+} ;
+
+inline chimesPathVariants::chimesPathVariants() : order(0)
+{
+    ;
+}
+
+inline int chimesPathVariants::get(int pair_typ, double inner_cutoff, double outer_cutoff)
+{
+    // Linear search: a parameter file has a handful of variants. Cutoffs are compared exactly
+    // because they are read from the same file entries.
+    for (int v = 0; v < cutoff.size(); v++)
+        if ((pair_type[v] == pair_typ) && (cutoff[v][0] == inner_cutoff) && (cutoff[v][1] == outer_cutoff))
+            return v;
+
+    vector<double> new_cutoff(2);
+    new_cutoff[0] = inner_cutoff;
+    new_cutoff[1] = outer_cutoff;
+
+    cutoff.push_back(new_cutoff);
+    pair_type.push_back(pair_typ);
+
+    return cutoff.size() - 1;
+}
+
+// Per-pair cache of the cutoff-weighted Chebyshev polynomials X_n(r) = fcut(r) T_n(s(r)) and their
+// distance derivatives D_n(r) = dX_n/dr, for every cutoff variant of the pair's type.
+
+class chimesPathCache
+{
+public:
+    inline chimesPathCache() ;
+
+    int            nvariants;   // Variants per pair
+    int            stride;      // Doubles per (pair, variant) entry: 2*(order+1)
+    vector<int>    offset;      // [pair idx*nvariants + variant] start of the entry in data, or -1 if the pair is beyond that outer cutoff
+    vector<double> data;        // Each entry holds X_0..X_order followed by D_0..D_order
+} ;
+
+inline chimesPathCache::chimesPathCache() : nvariants(0), stride(0)
+{
+    ;
+}
+
+// Coefficient tree of one cluster type: the M-index coefficient tensor stored as a compressed sparse
+// fiber (CSF) tree. The terms are sorted by their power tuples; terms that share the first k powers
+// share one node at level k. One sweep of the tree gives the cluster energy and all M derivatives.
+
+template <int M>
+class chimesCSFTree
+{
+public:
+    inline chimesCSFTree() ;
+
+    vector<unsigned char> power[M];    // [level][node] power of the slot at that level
+    vector<int>           child[M-1];  // [level][node] first child at the next level; children of node n are child[n]..child[n+1]-1
+    vector<double>        coeff;       // [leaf] polynomial coefficient
+    int                   nroots;      // Nodes at level 0
+} ;
+
+template <int M>
+inline chimesCSFTree<M>::chimesCSFTree() : nroots(0)
+{
+    ;
+}
+
+// A 64-byte aligned array of doubles for the vector loops of the hierarchical 4-body kernel
+// (heap allocations are only guaranteed 16-byte alignment).
+
+class chimesPathAlignedBuffer
+{
+public:
+    inline chimesPathAlignedBuffer() ;
+    inline void   alloc(size_t n) ;     // Allocates and zeroes n doubles
+    inline size_t bytes() const ;
+
+    double *p;                          // Aligned start
+
+private:
+    vector<double> storage;
+} ;
+
+inline chimesPathAlignedBuffer::chimesPathAlignedBuffer() : p(nullptr)
+{
+    ;
+}
+
+inline void chimesPathAlignedBuffer::alloc(size_t n)
+{
+    // Over-allocate by 8 doubles (64 bytes) and round the start address up to the next multiple
+    // of 64. p then points to n zero-initialized doubles inside storage.
+    storage.assign(n + 8, 0.0);
+    p = (double *)(((uintptr_t)storage.data() + 63) & ~(uintptr_t)63);
+}
+
+inline size_t chimesPathAlignedBuffer::bytes() const
+{
+    return storage.capacity() * sizeof(double);
+}
+
+#endif
 
 enum class fcutType
 {
@@ -590,6 +749,76 @@ public:
     void cp1d_eval_range(const CP1DTable &tab, double rquery, double rc, int q0, int q1, double *val, double *der);
 #endif
 
+    // New for the PathChIMES evaluation (pair_style chimesFF pathchimes)
+#ifdef CHIMES_PATH
+    // The 3- and 4-body terms are evaluated from a per-pair cache of the cutoff-weighted Chebyshev
+    // polynomials, X_n(r) = fcut(r) T_n(s(r)), and their derivatives D_n(r) = dX_n/dr, filled once per
+    // pair per step and shared by every cluster that contains the pair, and from the coefficient tree
+    // of each cluster type, which sums the polynomial so that partial products shared by terms are
+    // formed once. The arithmetic is that of compute_3B/compute_4B; only its order changes, so results
+    // agree to floating-point roundoff.
+    //
+    // A pair index is the caller's running index of a registered atom pair. Slots are the pairs of a
+    // cluster in the order ij ik jk (3-body) or ij ik il jk jl kl (4-body). A cluster key is the
+    // integer path_cluster_key builds from the atom type indices of a cluster in slot order.
+
+    // Limits and the public interface. The functions are grouped as: set-up and cache, tree
+    // sweeps, 4-body hierarchical reuse, 3-body pair-level reuse, 2-body SIMD batches.
+    static const int path_max_order = 25;   // Largest 3-/4-body polynomial order the batch buffers hold
+    static const int path_lanes     = 8;    // Clusters evaluated together by one sweep: 8 doubles fill one AVX-512 register
+
+    string path_init();                                                   // Builds the cutoff-variant tables and coefficient trees; returns "" or the reason the parameter file cannot use pathchimes
+    void   path_resize_cache(int npairs);                                 // Allocates the cache for npairs registered pairs
+    void   path_fill_cache(int pair_idx, int pair_typ, double dx);        // Stores X and D of one pair at distance dx, for every cutoff variant of its pair type
+    int    path_pair_type(int typ_idx_1, int typ_idx_2);                  // ChIMES pair type index of two atom type indices
+    int    path_cluster_key(int nbody, const int *typ_idxs);              // Cluster key of nbody atom type indices
+    int    path_ncluster_keys(int nbody);                                 // Number of possible cluster keys
+    bool   path_cluster_active(int nbody, int key, const int *pair_idxs); // True if the cluster type is included and every slot pair is inside its outer cutoff
+    bool   path_compute_cluster(int nbody, int key, const int *pair_idxs, double & energy, double *deriv); // Energy and dE/dr per slot of one cluster; returns false if the cluster is inactive
+    void   path_compute_batch(int nbody, int key, const int *pair_idxs, int nclusters, double *energy, double *deriv); // Same for up to path_lanes active clusters of one key, swept together; pair_idxs[c*npairs + slot], energy[c], deriv[c*npairs + slot]
+    void   path_memory(size_t & cache_bytes, size_t & tree_bytes);        // Bytes held by the pair caches and by the coefficient trees (for reporting)
+
+    // Hierarchical reuse for the 4-body term. The cluster list of one type is a prefix tree:
+    // owner atom i, its pairs (i,j), the triangles (i,j,k) on each pair, the tetrahedra (i,j,k,l)
+    // on each triangle. With the coefficient tensor held densely in face-first slot order
+    // [ij ik jk | il jl kl], the ij mode is contracted once per (i,j) run, the ik and jk modes once
+    // per triangle, and only the three l-side modes per tetrahedron; derivatives return up the same
+    // tree. Runs are found from consecutive clusters with equal (i,j) and (i,j,k), so any list
+    // order is correct; the bitset enumeration produces maximal runs.
+    //
+    // Pair-level symmetry: when the last two atoms of a cluster type have the same element, the
+    // tensor is unchanged by exchanging k and l, so the table contracted over the ij mode is
+    // symmetric in the index pairs (ik,jk) and (il,jl). Only the upper triangle is contracted and
+    // the lower one is copied; the ij derivative uses the same triangle of the symmetrized adjoint.
+
+    string path_init_4B_reuse(bool use_symmetry = true);                  // Builds the dense tensors; returns "" or why the 4-body term cannot use hierarchical reuse. use_symmetry: see path_4b_symmetric
+    void   path_compute_4B_reuse(int key, int nclusters, const int *atoms, const int *pair_idxs, double *pair_deriv, double & energy); // nclusters active clusters of one key in list order (atoms[4c+a], pair_idxs[6c+s]); adds the energy and dE/dr of every pair to pair_deriv[pair idx]
+    size_t path_4B_reuse_bytes();                                         // Bytes held by the dense tensors and scratch (for reporting)
+    void   path_4B_reuse_counts(long long counts[3]);                     // (i,j) runs, triangles and tetrahedra processed so far (for reporting)
+
+    // Pair-level reuse for the 3-body term. With the coefficient tensor of a cluster type held densely
+    // as C[ij][ik][jk], the ij mode is contracted once for all triangles (i,j,k) on the pair (i,j):
+    // M = sum_a X_ij[a] C[a] and Md = sum_a D_ij[a] C[a]. A triangle then needs three matrix-vector
+    // products: E = x_ik.M.x_jk, dE/dr_ik = d_ik.M.x_jk, dE/dr_jk = x_ik.M.d_jk, dE/dr_ij = x_ik.Md.x_jk.
+    // The matrices are rebuilt whenever the ij pair or the cluster type changes between consecutive
+    // triangles, so any list order is correct; the bitset enumeration lists the triangles of one
+    // (i,j) consecutively. Inactive triangles are skipped here.
+
+    string path_init_3B_reuse();                                          // Builds the dense tensors; returns "" or why the 3-body term cannot use pair-level reuse
+    void   path_compute_3B_reuse(int ntriangles, const int *keys, const int *pair_idxs, double *pair_deriv, double & energy); // keys[t]: cluster key of triangle t in its atom order; pair_idxs[3t+s]: pair index of slots ij, ik, jk; adds the energy and dE/dr of every pair to pair_deriv[pair idx]
+    size_t path_3B_reuse_bytes();                                         // Bytes held by the dense tensors and scratch (for reporting)
+    void   path_3B_reuse_counts(long long counts[2]);                     // Pair matrices built and triangles evaluated so far (for reporting)
+
+    // Two-body term in SIMD batches. Pairs of one pair type are evaluated path_lanes at a time:
+    // the Morse variable, the Chebyshev recurrences and the cutoff function run across the lanes.
+    // The arithmetic is that of compute_2B. Pairs in the penalty region or below the inner cutoff
+    // are not batched (path_2B_range returns false); the caller passes them to compute_2B, which
+    // also keeps the warnings and the badness flag.
+
+    void   path_2B_range(int pair_typ, double & batch_min, double & outer_cutoff); // Distances batch_min <= dx < outer_cutoff can be batched
+    void   path_compute_2B_batch(int pair_typ, int npairs, const double *dx, double *energy, double *deriv); // Energy and dE/dr of up to path_lanes pairs of one pair type, all inside the batch range
+#endif
+
 private:
         
     string            xform_style;    //  Morse, direct, inverse, etc...
@@ -668,6 +897,57 @@ private:
     vector<vector<vector<int> > >    chimes_4b_powers;    // [nquads][nparams][constit. pair]
     vector<vector<double> >          chimes_4b_params;    // [nquads][nparams]    
     vector<vector<vector<double> > > chimes_4b_cutoff;    // [nquads][2][constit. pair] inner and outer cutoff for pair 1
+
+#ifdef CHIMES_PATH
+    // PathChIMES evaluation
+
+    chimesPathVariants path_variants_3b;   // Cutoff variants of the 3-body cluster slots
+    chimesPathVariants path_variants_4b;   // Cutoff variants of the 4-body cluster slots
+    chimesPathCache    path_cache_3b;      // Per-pair polynomial cache for the 3-body term
+    chimesPathCache    path_cache_4b;      // Per-pair polynomial cache for the 4-body term
+    vector<chimesCSFTree<3> > path_trees_3b;  // [ntrips] coefficient tree of each 3-body cluster type
+    vector<chimesCSFTree<6> > path_trees_4b;  // [nquads] coefficient tree of each 4-body cluster type
+    vector<double>       path_Tn;            // Scratch for set_cheby_polys
+    vector<double>       path_Tnd;
+
+    // Hierarchical reuse for the 4-body term
+
+    int                            path_4b_nbasis;        // Basis functions per slot held densely (largest 4-body power + 1), 0 if not in use
+    vector<chimesPathAlignedBuffer> path_4b_dense;      // [cluster key] dense coefficient tensor in face-first slot order
+    vector<char>                   path_4b_symmetric;     // [cluster key] the tensor is unchanged when atoms k and l are exchanged (ik <-> il, jk <-> jl); then half of the (i,j)-level table is computed and mirrored
+    chimesPathAlignedBuffer      path_4b_T1;            // Scratch: tensor contracted over the ij mode
+    chimesPathAlignedBuffer      path_4b_W2;            // Scratch: adjoint accumulated over a (i,j) run
+    chimesPathAlignedBuffer      path_4b_T2;            // Scratch: contracted over ij and ik
+    chimesPathAlignedBuffer      path_4b_R;             // Scratch: contracted over the face
+    chimesPathAlignedBuffer      path_4b_W;             // Scratch: adjoint accumulated over a triangle
+    chimesPathAlignedBuffer      path_4b_V;             // Scratch: triangle gradient
+    long long                      path_4b_counts[3];     // (i,j) runs, triangles, tetrahedra processed
+
+    // Pair-level reuse for the 3-body term
+
+    int                            path_3b_nbasis;        // Basis functions per slot held densely (largest 3-body power + 1), 0 if not in use
+    int                            path_3b_stride;        // Row length of the dense tensors and matrices: nbasis rounded up to a multiple of 8, zero padded
+    vector<chimesPathAlignedBuffer> path_3b_dense;      // [cluster key] dense coefficient tensor; entry [ij = a][ik = b][jk = c] at [chunk][a][lane] with b*path_3b_stride + c = 8*chunk + lane
+    chimesPathAlignedBuffer      path_3b_M;             // Scratch: tensor contracted with the ij polynomials
+    chimesPathAlignedBuffer      path_3b_Md;            // Scratch: tensor contracted with the ij polynomial derivatives
+    long long                      path_3b_counts[2];     // Pair matrices built, triangles evaluated
+
+    template <int NP> void path_3B_reuse_run(int ntriangles, const int *keys, const int *pair_idxs, double *pair_deriv, double & energy);
+
+    // Two-body term in SIMD batches
+
+    int                            path_2b_norder;        // Chebyshev polynomials per pair type held densely (2-body order + 1)
+    vector<double>                 path_2b_coeff;         // [pair type*norder + n] coefficient of T_n
+    vector<double>                 path_2b_coeff_n;       // [pair type*norder + n] n times the coefficient of T_n
+    vector<double>                 path_2b_x_avg;         // [pair type] centre of the Morse variable range
+    vector<double>                 path_2b_x_diff;        // [pair type] half-width of the Morse variable range
+
+    void path_init_2B();
+    chimesPathClusterView path_cluster_view(int nbody, int key);
+    void path_init_variants(int nbody, chimesPathVariants & variants);
+    template <int NA> void path_4B_reuse_run(int key, int nclusters, const int *atoms, const int *pair_idxs, double *pair_deriv, double & energy);
+    void path_fill_cache_one(chimesPathCache & cache, const chimesPathVariants & variants, int pair_idx, int pair_typ, double dx);
+#endif
 
     // Tools for compute functions
         

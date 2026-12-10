@@ -42,6 +42,10 @@
 #include <sstream>
 #include <string>
 #include <fstream>
+#ifdef CHIMES_PATH
+#include <algorithm>
+#include <utility>
+#endif
 
 using namespace LAMMPS_NS;
 
@@ -540,6 +544,24 @@ PairCHIMES::PairCHIMES(LAMMPS *lmp) : Pair(lmp)
 	
 	chimes_calculator.init(me);  
     for_fitting = false;
+#ifdef CHIMES_PATH
+    // Defaults of the pathchimes evaluation. use_path is set by the keyword "pathchimes" in settings();
+    // every kernel is on by default and can be switched off by its keyword (see settings()).
+    // The timers accumulate wall time per phase and are printed by the destructor if the
+    // environment variable CHIMES_TIMING is set to a positive number.
+    use_path  = false;
+    path_simd = true;
+    path_rips = true;
+    path_hash_ownership = true;
+    path_4b_reuse = true;
+    path_2b_simd = true;
+    path_3b_reuse = true;
+    path_4b_symmetry = true;
+    path_warned_self_image = false;
+    path_timing = getenv("CHIMES_TIMING") && (atoi(getenv("CHIMES_TIMING")) > 0);
+    path_time_neighlist = path_time_registry = path_time_cache = 0.0;
+    path_time_2b = path_time_3b = path_time_4b = 0.0;
+#endif
 #ifdef FINGERPRINT
     fingerprint = false;
 #endif
@@ -580,6 +602,10 @@ PairCHIMES::PairCHIMES(LAMMPS *lmp) : Pair(lmp)
 
 PairCHIMES::~PairCHIMES()
 {
+#ifdef CHIMES_PATH
+	// Prints only if CHIMES_TIMING or CHIMES_MEMORY is set; done here so that it covers the whole run
+	report_path_instrumentation();
+#endif
 	if (allocated) 
 	{   	    
 	    memory->destroy(setflag);
@@ -592,6 +618,73 @@ PairCHIMES::~PairCHIMES()
 
 void PairCHIMES::settings(int narg, char **arg)
 {
+#ifdef CHIMES_PATH
+	// The keyword pathchimes, anywhere in the argument list, selects the PathChIMES evaluation.
+	// For testing, nosimd evaluates clusters one at a time instead of in SIMD batches, norips
+	// builds the cluster lists with the nested loops of build_mb_neighlists, orient tag assigns
+	// each cluster to its lowest-tag atom (the default rule) instead of to its atom with the lowest
+	// hashed tag, nok4 evaluates the 4-body term by the SIMD tree sweep instead of by
+	// hierarchical reuse across clusters, and no2bsimd evaluates the 2-body term one pair at a
+	// time with compute_2B instead of in SIMD batches, and nok4sym makes the hierarchical 4-body
+	// kernel contract the full (i,j)-level table instead of half of it, and nok3 evaluates the
+	// 3-body term by the SIMD tree sweep instead of by pair-level reuse across triangles. nok is
+	// short for "nok3 nok4": it switches the reuse between clusters off for both many-body terms
+	// and leaves everything else (SIMD batches including the 2-body term, bitset cluster lists,
+	// pair registry, hashed ownership) on. The remaining arguments are handled as before.
+	//
+	// The pathchimes keywords are removed from the argument list here and the remaining arguments
+	// are passed to the unchanged parsing code below through narg and arg.
+
+	std::vector<char *> other_args;
+
+	for (int a = 0; a < narg; a++)
+	{
+		if (utils::strmatch(arg[a], "^pathchimes$"))
+			use_path = true;
+		else if (utils::strmatch(arg[a], "^nosimd$"))
+			path_simd = false;
+		else if (utils::strmatch(arg[a], "^norips$"))
+			path_rips = false;
+		else if (utils::strmatch(arg[a], "^nok$"))	// nok = nok3 nok4: both many-body terms by the tree sweep
+		{
+			path_3b_reuse = false;
+			path_4b_reuse = false;
+		}
+		else if (utils::strmatch(arg[a], "^nok4$"))
+			path_4b_reuse = false;
+		else if (utils::strmatch(arg[a], "^no2bsimd$"))
+			path_2b_simd = false;
+		else if (utils::strmatch(arg[a], "^nok3$"))
+			path_3b_reuse = false;
+		else if (utils::strmatch(arg[a], "^nok4sym$"))
+			path_4b_symmetry = false;
+		else if (utils::strmatch(arg[a], "^orient$"))
+		{
+			if (a + 1 >= narg)
+				error -> all(FLERR,"Illegal pair_style chimesFF command: orient expects tag or hash");
+
+			std::string rule = arg[++a];
+
+			if (rule == "tag")
+				path_hash_ownership = false;
+			else if (rule == "hash")
+				path_hash_ownership = true;
+			else
+				error -> all(FLERR,"Illegal pair_style chimesFF command: orient expects tag or hash");
+		}
+		else
+			other_args.push_back(arg[a]);
+	}
+
+	narg = other_args.size();
+	arg  = other_args.data();
+#else
+	// Built without -DCHIMES_PATH: stop with a clear message instead of an unknown-argument error
+	for (int a = 0; a < narg; a++)
+		if (utils::strmatch(arg[a], "^pathchimes$"))
+			error -> all(FLERR,"pair_style chimesFF pathchimes requires LAMMPS to be installed with ./install.sh PATHCHIMES");
+#endif
+
 	if (narg > 3) 
 		error -> all(FLERR,"Illegal pair_style command. Expects no more than three arguments (string: fitting or fingerprint and iofreq)");
         
@@ -708,6 +801,126 @@ void PairCHIMES::coeff(int narg, char **arg)
 	// }
 	maxcut_4b = chimes_calculator.max_cutoff_4B();
 	// if (maxcut_4b==0.0 && fingerprint){maxcut_4b=maxcut_3b;}
+
+#ifdef CHIMES_PATH
+	// pathchimes evaluates the analytic 3- and 4-body polynomials. It therefore does not apply when the
+	// parameter file replaces one of those terms by a table or a tensor decomposition (3-body tables;
+	// 4-body CPD, direct or tabulated; 4-body SVD 4|2 or 3|3): those evaluators are approximations of
+	// the polynomial with their own data, and running pathchimes instead would silently change the model
+	// the user asked for. It also does not apply to fingerprint runs, which need the per-cluster
+	// distances. In each case the keyword is ignored with a message and the default path is used.
+#ifdef TABULATION
+	if (use_path && chimes_calculator.tabulate_3B)
+	{
+		if (comm->me == 0)
+			std::cout << "chimesFF: pathchimes ignored for tabulated 3-body parameters" << std::endl;
+		use_path = false;
+	}
+	if (use_path && (chimes_calculator.tabulate_4B_cp_direct || chimes_calculator.tabulate_4B_cp
+	                || chimes_calculator.tabulate_4B_svd4x2    || chimes_calculator.tabulate_4B_svd3x3))
+	{
+		if (comm->me == 0)
+			std::cout << "chimesFF: pathchimes ignored for a tabulated or decomposed (CPD/SVD) 4-body term" << std::endl;
+		use_path = false;
+	}
+#endif
+#ifdef FINGERPRINT
+	if (use_path && fingerprint)
+	{
+		if (comm->me == 0)
+			std::cout << "chimesFF: pathchimes ignored when fingerprinting" << std::endl;
+		use_path = false;
+	}
+#endif
+	if (use_path)
+	{
+		// Coefficient trees, cutoff variants and 2-body tables. A non-empty return value means
+		// the parameter file cannot be evaluated by pathchimes at all, which is an error.
+
+		std::string why = chimes_calculator.path_init();
+
+		if (!why.empty())
+			error -> all(FLERR, "pair_style chimesFF pathchimes: " + why);
+
+		// The reuse kernels are optional refinements. If one cannot be set up for this parameter
+		// file (reason returned as text), that term is evaluated by the tree sweep instead and
+		// the run continues.
+
+		if (path_4b_reuse && (chimes_calculator.poly_orders[2] > 0))
+		{
+			std::string why_4b = chimes_calculator.path_init_4B_reuse(path_4b_symmetry);
+
+			if (!why_4b.empty())
+			{
+				if (comm->me == 0)
+					std::cout << "chimesFF: pathchimes 4-body term by the tree sweep (" << why_4b << ")" << std::endl;
+				path_4b_reuse = false;
+			}
+		}
+		else
+			path_4b_reuse = false;
+
+		if (path_3b_reuse && (chimes_calculator.poly_orders[1] > 0))
+		{
+			std::string why_3b = chimes_calculator.path_init_3B_reuse();
+
+			if (!why_3b.empty())
+			{
+				if (comm->me == 0)
+					std::cout << "chimesFF: pathchimes 3-body term by the tree sweep (" << why_3b << ")" << std::endl;
+				path_3b_reuse = false;
+			}
+		}
+		else
+			path_3b_reuse = false;
+
+#ifdef TABULATION
+		// A tabulated 2-body term is evaluated by compute_2B from its table, not from the polynomial
+		if (chimes_calculator.tabulate_2B)
+			path_2b_simd = false;
+#endif
+		if (path_2b_simd)
+		{
+			// Pair type of every pair of atom types and the distance range of each pair type that is batched
+
+			const int natmtyps = chimes_calculator.natmtyps;
+			const int lanes    = chimesFF::path_lanes;
+			int       npairtyps = 0;
+
+			path_2b_pair_type.resize(natmtyps*natmtyps);
+
+			for (int a = 0; a < natmtyps*natmtyps; a++)
+			{
+				path_2b_pair_type[a] = chimes_calculator.path_pair_type(a/natmtyps, a%natmtyps);
+				npairtyps = std::max(npairtyps, path_2b_pair_type[a] + 1);
+			}
+
+			path_2b_batch_min.resize(npairtyps);
+			path_2b_outer    .resize(npairtyps);
+
+			for (int p = 0; p < npairtyps; p++)
+				chimes_calculator.path_2B_range(p, path_2b_batch_min[p], path_2b_outer[p]);
+
+			// One batch buffer per pair type, each with room for "lanes" pairs: atom indices,
+			// distance and distance vector of each waiting pair
+
+			path_2b_batch_count.assign(npairtyps, 0);
+			path_2b_batch_atoms.resize(npairtyps*lanes*2);
+			path_2b_batch_r    .resize(npairtyps*lanes);
+			path_2b_batch_dr   .resize(npairtyps*lanes*CHDIM);
+		}
+
+		// One line that states which kernels are active; the test scripts read it
+
+		if (comm->me == 0)
+			std::cout << "chimesFF: pathchimes evaluation enabled; SIMD batches " << (path_simd ? "on" : "off")
+			          << ", bitset cluster lists " << (path_rips ? "on" : "off")
+			          << ", cluster ownership by " << (path_hash_ownership ? "hashed tag" : "tag")
+			          << ", 4-body by " << (path_4b_reuse ? (path_4b_symmetry ? "hierarchical reuse with pair-level symmetry" : "hierarchical reuse") : "tree sweep")
+			          << ", 3-body by " << (path_3b_reuse ? "pair-level reuse" : "tree sweep")
+			          << ", 2-body " << (path_2b_simd ? "in SIMD batches" : "pair by pair") << std::endl;
+	}
+#endif
 }
 void writeClusterDataComp(const string& filename, const vector<vector<double>>& data) 
 {
@@ -1229,7 +1442,34 @@ void PairCHIMES::compute(int eflag, int vflag)
 		if (chimes_calculator.rank == 0)
 			std::cout << "Updating chimesFF neighbor lists..." << std::endl;
 			
+#ifdef CHIMES_PATH
+		double time_0 = MPI_Wtime();
+
+		// With pathchimes (and without "norips") the cluster lists are built by the bitset
+		// enumeration. It returns false if it cannot be used for this box, and the default
+		// build_mb_neighlists then runs instead. Without pathchimes the condition is false and the
+		// default function runs as before.
+
+		if (!(use_path && path_rips && build_path_neighlists()))
+#endif
 		build_mb_neighlists();		
+#ifdef CHIMES_PATH
+		double time_1 = MPI_Wtime();
+
+		// The lists are new: index their pairs again (the pair cache is addressed by these
+		// indices) and, for the 3-body reuse kernel, put the triangles in the order it needs
+
+		if (use_path)
+		{
+			build_path_pair_registry();
+
+			if (path_3b_reuse)
+				build_path_3B_order();
+		}
+
+		path_time_neighlist += time_1 - time_0;
+		path_time_registry  += MPI_Wtime() - time_1;
+#endif
 		if (chimes_calculator.rank == 0)
 		{
 			std::cout << "	Rank " << me << " 3-body list size: " << neighborlist_3mers.size() << std::endl;
@@ -1248,6 +1488,16 @@ void PairCHIMES::compute(int eflag, int vflag)
 	////////////////////////////////////////
 	// Compute 1- and 2-body interactions
 	////////////////////////////////////////
+#ifdef CHIMES_PATH
+	double time_2b = MPI_Wtime();
+
+	// The batched function replaces the whole 1- and 2-body loop below. The "else" makes the
+	// loop that follows the alternative, so the default code is not duplicated.
+
+	if (use_path && path_2b_simd)
+		compute_path_2B();
+	else
+#endif
 	for (ii = 0; ii < inum; ii++)		// Loop over the atoms owned by the current process
 	{
 		i     = ilist[ii];				// Index of the current atom
@@ -1360,6 +1610,10 @@ void PairCHIMES::compute(int eflag, int vflag)
 	}
 	#endif
 
+#ifdef CHIMES_PATH
+	path_time_2b += MPI_Wtime() - time_2b;
+#endif
+
     // Document badness for configuration: current timestep, current rank, worst badness seen by rank
     if (for_fitting)
         if(update->ntimestep % output->every_dump[0] == 0)
@@ -1368,8 +1622,66 @@ void PairCHIMES::compute(int eflag, int vflag)
 
 
 	// if (chimes_calculator.poly_orders[1] > 0 || tmp_FP)
+#ifdef CHIMES_PATH
+	if (use_path && chimes_calculator.poly_orders[1] > 0)
+	{
+		////////////////////////////////////////
+		// Compute 3- and 4-body interactions through the pair cache
+		////////////////////////////////////////
+
+		// Distance and cutoff-weighted polynomials of every registered pair, once per step
+		//
+		// get_dist returns the minimum-image distance and stores the pair vector, which is kept
+		// for the conversion of dE/dr to forces. path_fill_cache stores fcut*T_n and its
+		// derivative for every cutoff variant of the pair's type. After this loop no 3- or 4-body
+		// kernel computes a distance or a polynomial.
+
+		double time_cache = MPI_Wtime();
+
+		for (int p = 0; p < path_pair_i.size(); p++)
+		{
+			i = path_pair_i[p];
+			j = path_pair_j[p];
+
+			path_pair_r[p] = get_dist(i, j, &path_pair_dr[CHDIM*p]);
+
+			chimes_calculator.path_fill_cache(p, chimes_calculator.path_pair_type(chimes_type[type[i]-1], chimes_type[type[j]-1]), path_pair_r[p]);
+		}
+
+		double time_3b = MPI_Wtime();
+
+		// Per-atom energy or virial tallies need per-cluster values, which the reuse kernels do not
+		// produce; those steps use the tree sweep
+
+		if (path_3b_reuse && !(evflag && (eflag_atom || vflag_atom)))
+			compute_path_3B_reuse();
+		else
+			compute_path(3);
+
+		double time_4b = MPI_Wtime();
+
+		if (chimes_calculator.poly_orders[2] > 0)
+		{
+			// Per-atom energy or virial tallies need per-cluster values, which the hierarchical
+			// kernel does not produce; those steps use the tree sweep
+
+			if (path_4b_reuse && !(evflag && (eflag_atom || vflag_atom)))
+				compute_path_4B_reuse();
+			else
+				compute_path(4);
+		}
+
+		path_time_cache += time_3b - time_cache;
+		path_time_3b    += time_4b - time_3b;
+		path_time_4b    += MPI_Wtime() - time_4b;
+	}
+	else
+#endif
 	if (chimes_calculator.poly_orders[1] > 0)
 	{
+#ifdef CHIMES_PATH
+		double time_3b = MPI_Wtime();
+#endif
 		////////////////////////////////////////
 		// Compute 3-body interactions
 		////////////////////////////////////////
@@ -1439,6 +1751,9 @@ void PairCHIMES::compute(int eflag, int vflag)
 
 			CHIMES_PROF_FINE_LAP(PROF_3B_FORCE_TALLY);
 		}		
+#ifdef CHIMES_PATH
+		path_time_3b += MPI_Wtime() - time_3b;
+#endif
 	}
 
 	CHIMES_PROF_BLOCK_END(PROF_3B_FORCE_TALLY);
@@ -1453,6 +1768,12 @@ void PairCHIMES::compute(int eflag, int vflag)
 	#endif
 
     // if (chimes_calculator.poly_orders[2] > 0 || tmp_FP)
+#ifdef CHIMES_PATH
+	double time_4b = MPI_Wtime();
+
+	// The next line guards the default 4-body block that follows it
+	if (!use_path)    // Otherwise already done with the 3-body term above
+#endif
 	if (chimes_calculator.poly_orders[2] > 0)
 
 	{
@@ -1562,6 +1883,9 @@ void PairCHIMES::compute(int eflag, int vflag)
 			CHIMES_PROF_FINE_LAP(PROF_4B_FORCE_TALLY);
             
 		}
+#ifdef CHIMES_PATH
+		path_time_4b += MPI_Wtime() - time_4b;
+#endif
 	}
 
 	CHIMES_PROF_BLOCK_END(PROF_4B_FORCE_TALLY);
@@ -1589,6 +1913,1246 @@ if (vflag_fdotr)
 
 	return;
 }
+
+#ifdef CHIMES_PATH
+
+// =============================================================================================
+// PathChIMES evaluation: the LAMMPS side
+// =============================================================================================
+// The functions from here to the closing #endif are used only with "pair_style chimesFF pathchimes".
+// The numerical kernels are in chimesFF (chimesFF/src/chimesFF.cpp, section "PathChIMES
+// evaluation"); the functions here prepare their input from the LAMMPS data
+// structures and turn their output into forces, energy and virial.
+//
+// What happens in one call of compute() with pathchimes:
+//
+//   only when LAMMPS has rebuilt its neighbor list (neighbor->ago == 0):
+//     build_path_neighlists()       lists of triplets and quadruplets (neighborlist_3mers/4mers)
+//     build_path_pair_registry()    one index per distinct atom pair that occurs in those lists
+//     build_path_3B_order()         triangles in the order the 3-body reuse kernel needs
+//   every step:
+//     compute_path_2B()             1- and 2-body terms
+//     [loop in compute()]          distance, pair vector and basis cache of every registered pair
+//     compute_path_3B_reuse()       3-body term           (or compute_path(3): tree sweep)
+//     compute_path_4B_reuse()       4-body term           (or compute_path(4): tree sweep)
+//
+// Data that connects these steps:
+//
+//   pair index       position of a pair in path_pair_i/j/r/dr and in the basis cache of chimesFF
+//   path_3mer_pair_idx, path_4mer_pair_idx
+//                    for every cluster and slot: 2*(pair index) + direction bit
+//   path_pair_deriv   dE/dr per pair index, summed over clusters by the reuse kernels
+//
+// Parallel runs: a cluster is evaluated by exactly one MPI rank, the rank that owns the atom
+// with the smallest ownership key among its atoms. Forces on ghost atoms are sent back to their
+// owners by LAMMPS (newton on is required by this pair style), so adding a force to a ghost atom
+// here is correct.
+//
+// The kernels return dE/dr for each pair. For a pair (a,b) with vector d = x_b - x_a and
+// distance r, the contributions are
+//
+//     f_a += (dE/dr) d / r        f_b -= (dE/dr) d / r        virial -= (dE/dr) d (x) d / r
+//
+// which is what every "fscalar" loop below does (fscalar = (dE/dr) / r).
+// =============================================================================================
+// Virial of one pair: stress -= (dE/dr) d (x) d / r, with fscalar = (dE/dr) / r and the six
+// components in the order xx xy xz yy yz zz
+static inline void path_add_virial(double *stress, double fscalar, const double *dr)
+{
+	stress[0] -= fscalar * dr[0] * dr[0];	// xx tensor component
+	stress[1] -= fscalar * dr[0] * dr[1];	// xy tensor component
+	stress[2] -= fscalar * dr[0] * dr[2];	// xz tensor component
+	stress[3] -= fscalar * dr[1] * dr[1];	// yy tensor component
+	stress[4] -= fscalar * dr[1] * dr[2];	// yz tensor component
+	stress[5] -= fscalar * dr[2] * dr[2];	// zz tensor component
+}
+
+void PairCHIMES::report_path_instrumentation()
+{
+	// CHIMES_TIMING=1: seconds spent in each phase, maximum and mean over ranks.
+	// CHIMES_MEMORY=1: bytes held by the many-body data structures on each rank and the process
+	// high-water mark (VmHWM from /proc/self/status). Both are benchmark instrumentation.
+
+	if (path_timing)
+	{
+		// Timers of this rank; reduced to the maximum and the sum over ranks and printed by rank 0.
+		// A large difference between maximum and mean indicates uneven work between ranks.
+		double local[6] = {path_time_neighlist, path_time_registry, path_time_cache, path_time_2b, path_time_3b, path_time_4b};
+		double maxima[6], sums[6];
+
+		MPI_Allreduce(local, maxima, 6, MPI_DOUBLE, MPI_MAX, world);
+		MPI_Allreduce(local, sums,   6, MPI_DOUBLE, MPI_SUM, world);
+
+		if (comm->me == 0)
+		{
+			const char *names[6] = {"mb_neighlist", "pair_registry", "pair_cache", "2body", "3body", "4body"};
+
+			for (int k = 0; k < 6; k++)
+				printf("CHIMES_TIMING %-14s max %12.6f s  mean %12.6f s\n", names[k], maxima[k], sums[k]/comm->nprocs);
+		}
+	}
+
+	if (use_path && getenv("CHIMES_MEMORY") && (atoi(getenv("CHIMES_MEMORY")) > 0))
+	{
+		// Bytes of a vector of vectors: the outer array plus the heap block of every inner vector
+		auto list_bytes = [](const std::vector<std::vector<int> > & lists) -> double
+		{
+			double bytes = lists.capacity() * sizeof(std::vector<int>);
+
+			for (int c = 0; c < lists.size(); c++)
+				bytes += lists[c].capacity() * sizeof(int);
+
+			return bytes;
+		};
+
+		size_t cache_bytes, tree_bytes;
+
+		chimes_calculator.path_memory(cache_bytes, tree_bytes);
+
+		double batch_bytes = 0.0;
+
+		for (int k = 0; k < path_batches.size(); k++)
+			batch_bytes += path_batches[k].capacity() * sizeof(int);
+
+		// Order: 3-body list, 4-body list, slot pair indices, pair registry, basis cache, batch lists
+		// (plus 4-body reuse storage, added below), coefficient trees, process high-water mark
+		double local[8] = {
+			list_bytes(neighborlist_3mers),
+			list_bytes(neighborlist_4mers),
+			(double)(path_3mer_pair_idx.capacity() + path_4mer_pair_idx.capacity()) * sizeof(int),
+			(double)(path_registry_keys.capacity() * sizeof(long long) + path_registry_vals.capacity() * sizeof(int)
+			         + (path_pair_i.capacity() + path_pair_j.capacity()) * sizeof(int)
+			         + (path_pair_r.capacity() + path_pair_dr.capacity()) * sizeof(double)),
+			(double)cache_bytes, batch_bytes, (double)tree_bytes, 0.0 };
+
+		if (path_4b_reuse)
+			local[5] += (double)chimes_calculator.path_4B_reuse_bytes()
+			          + (double)(path_pair_deriv.capacity() * sizeof(double) + (path_4b_atoms.capacity() + path_4b_pair_idxs.capacity()) * sizeof(int));
+
+		// VmHWM = peak resident set size of the process in kB, as reported by the Linux kernel
+		if (FILE *fp = fopen("/proc/self/status", "r"))
+		{
+			char line[256];
+
+			while (fgets(line, sizeof line, fp))
+				if (!strncmp(line, "VmHWM:", 6))
+					local[7] = atof(line + 6) * 1024.0;
+
+			fclose(fp);
+		}
+
+		double maxima[8], minima[8], sums[8];
+
+		MPI_Allreduce(local, maxima, 8, MPI_DOUBLE, MPI_MAX, world);
+		MPI_Allreduce(local, minima, 8, MPI_DOUBLE, MPI_MIN, world);
+		MPI_Allreduce(local, sums,   8, MPI_DOUBLE, MPI_SUM, world);
+
+		long long counts[3] = {(long long)neighborlist_3mers.size(), (long long)neighborlist_4mers.size(), (long long)path_pair_i.size()};
+		long long count_sums[3], count_maxima[3];
+
+		MPI_Allreduce(counts, count_sums,   3, MPI_LONG_LONG, MPI_SUM, world);
+		MPI_Allreduce(counts, count_maxima, 3, MPI_LONG_LONG, MPI_MAX, world);
+
+		if (comm->me == 0)
+		{
+			const char *names[8] = {"list_3mers", "list_4mers", "slot_pair_ids", "pair_registry", "pair_cache", "batches_k4", "trees", "vm_hwm"};
+
+			for (int k = 0; k < 8; k++)
+				printf("CHIMES_MEMORY %-14s min %14.0f  mean %14.0f  max %14.0f bytes\n", names[k], minima[k], sums[k]/comm->nprocs, maxima[k]);
+
+			printf("CHIMES_MEMORY counts 3mers total %lld max %lld  4mers total %lld max %lld  pairs total %lld max %lld\n",
+			       count_sums[0], count_maxima[0], count_sums[1], count_maxima[1], count_sums[2], count_maxima[2]);
+		}
+	}
+
+	if (path_timing && use_path && path_3b_reuse)
+	{
+		// Reuse counts of the 3-body kernel, summed over ranks
+
+		long long local[2], sums[2];
+
+		chimes_calculator.path_3B_reuse_counts(local);
+
+		MPI_Allreduce(local, sums, 2, MPI_LONG_LONG, MPI_SUM, world);
+
+		if (comm->me == 0)
+			printf("CHIMES_K3 pair matrices %lld  triangles %lld\n", sums[0], sums[1]);
+	}
+
+	if (path_timing && use_path && path_4b_reuse)
+	{
+		// Reuse counts of the hierarchical 4-body kernel, summed over ranks
+
+		long long local[3], sums[3];
+
+		chimes_calculator.path_4B_reuse_counts(local);
+
+		MPI_Allreduce(local, sums, 3, MPI_LONG_LONG, MPI_SUM, world);
+
+		if (comm->me == 0)
+			printf("CHIMES_K4 (i,j) runs %lld  triangles %lld  tetrahedra %lld\n", sums[0], sums[1], sums[2]);
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cluster lists
+// ---------------------------------------------------------------------------------------------
+bool PairCHIMES::build_path_neighlists()
+{
+	// ChIMES clusters are the sets of atoms in which every pair lies within the (padded) many-body
+	// cutoff: the triangles and tetrahedra of the Vietoris-Rips complex of the atoms. For each local
+	// atom i, take its forward neighbors (atoms later in the ownership order), compute their mutual
+	// distances once and store the results as adjacency bitsets; triangles (i,a,b) are then the set
+	// bits of the row of a after a, and tetrahedra (i,a,b,c) the set bits of row a AND row b after
+	// b. This lists the same clusters as build_mb_neighlists, each once, from its first atom in the
+	// ownership order.
+	//
+	// Ownership order: a cluster is evaluated by the rank that owns its first atom. Tag order (the
+	// rule of build_mb_neighlists) is spatially correlated after replicate or read_data, so every
+	// cluster that straddles a subdomain boundary goes to the same side and some ranks get far more
+	// work than others. Ordering by a bijective hash of the tag (odd multiplier modulo 2^64) gives
+	// each side an equal chance. The set of clusters and the energy are unchanged.
+	//
+	// Returns false on every rank, with the lists cleared, if any rank sees two neighbor candidates
+	// with the same tag (periodic self-images of a box smaller than twice the padded cutoff), which
+	// the bitsets cannot represent; the caller then uses build_mb_neighlists.
+
+	if ((chimes_calculator.poly_orders[1] == 0) && (chimes_calculator.poly_orders[2] == 0))
+		return true;	// 2-body model: no cluster lists
+
+	neighborlist_3mers.clear();
+	neighborlist_4mers.clear();
+
+	tagint  *tag  = atom -> tag;
+	int     *type = atom -> type;
+	double **x    = atom -> x;
+
+	// The lists are built with cutoff + skin so that they stay valid until LAMMPS rebuilds its
+	// own neighbor list; the kernels apply the exact cutoffs at every step
+
+	double maxcut_3b_padded = maxcut_3b + neighbor -> skin;
+	double maxcut_4b_padded = maxcut_4b + neighbor -> skin;
+	double cut_3b_sq = maxcut_3b_padded * maxcut_3b_padded;
+	double cut_4b_sq = maxcut_4b_padded * maxcut_4b_padded;
+	double cut_max_sq = std::max(cut_3b_sq, cut_4b_sq);
+	bool   do_4b = chimes_calculator.poly_orders[2] > 0;
+
+	// 0x9E3779B97F4A7C15 = floor(2^64 / golden ratio), the multiplier of Fibonacci hashing. It is
+	// odd, so the multiplication modulo 2^64 is one-to-one: two different tags never get the same
+	// key, and every rank computes the same key for the same atom.
+	auto ownership_key = [&](tagint t) -> unsigned long long
+	{
+		return path_hash_ownership ? (unsigned long long)t * 0x9E3779B97F4A7C15ULL : (unsigned long long)t;
+	};
+
+	std::vector<std::pair<unsigned long long, int> > forward;    // (ownership key, local index) of the forward neighbors of i, sorted by key
+	std::vector<unsigned long long>      adj_3b;     // [neighbor a][word] bit b set if a and b are within the 3-body cutoff
+	std::vector<unsigned long long>      adj_4b;
+	std::vector<char>                    in_3b;      // [neighbor a] a is within the 3-body cutoff of i
+	std::vector<char>                    in_4b;
+
+	int self_image = 0;
+
+	for (int ii = 0; ii < list->inum; ii++)
+	{
+		int i = list->ilist[ii];
+
+		if (chimes_type[type[i]-1] < 0)	// Not a ChIMES atom (hybrid pair styles)
+			continue;
+
+		int                *jlist = list->firstneigh[i];
+		unsigned long long  key_i = ownership_key(tag[i]);
+
+		// Step 1: forward neighbors of i = neighbors with a larger ownership key, inside the
+		// larger of the two padded cutoffs
+
+		forward.clear();
+
+		for (int jj = 0; jj < list->numneigh[i]; jj++)
+		{
+			int j = jlist[jj] & NEIGHMASK;
+
+			if ((j == i) || (chimes_type[type[j]-1] < 0))
+				continue;
+
+			unsigned long long key_j = ownership_key(tag[j]);
+
+			// Only neighbors "after" i: this is what makes i the first atom of every cluster it lists
+			if (key_j < key_i)
+				continue;
+
+			double dx = x[j][0] - x[i][0];
+			double dy = x[j][1] - x[i][1];
+			double dz = x[j][2] - x[i][2];
+
+			if (dx*dx + dy*dy + dz*dz < cut_max_sq)
+				forward.push_back(std::make_pair(key_j, j));
+		}
+
+		// Sorted by ownership key, so position a < b in "forward" means key(a) < key(b)
+
+		std::sort(forward.begin(), forward.end());
+
+		int nf    = forward.size();
+		int nword = (nf + 63) / 64;	// 64-bit words per bitset row
+
+		// Two periodic images of one atom in the neighbor list have the same tag and therefore the
+		// same key; the ordering a < b < c cannot tell them apart. Detect this and give up (see the
+		// end of the function).
+		for (int a = 1; a < nf; a++)
+			if (forward[a].first == forward[a-1].first)    // same tag (the hash is one-to-one)
+				self_image = 1;
+
+		if (self_image)
+			break;
+
+		adj_3b.assign((size_t)nf*nword, 0ULL);
+		adj_4b.assign((size_t)nf*nword, 0ULL);
+		in_3b.assign(nf, 0);
+		in_4b.assign(nf, 0);
+
+		// Step 2: distances from i and between forward neighbors, each computed once. Row a of
+		// adj_3b (adj_4b) is a bitset over the forward neighbors: bit b is set if a and b are
+		// within the padded 3-body (4-body) cutoff of each other.
+
+		for (int a = 0; a < nf; a++)
+		{
+			int    ja = forward[a].second;
+			double ax = x[ja][0] - x[i][0];
+			double ay = x[ja][1] - x[i][1];
+			double az = x[ja][2] - x[i][2];
+			double ra_sq = ax*ax + ay*ay + az*az;
+
+			// Is a itself within the 3-body (4-body) cutoff of i? The forward list was built with the
+			// larger of the two cutoffs.
+			in_3b[a] = ra_sq < cut_3b_sq;
+			in_4b[a] = ra_sq < cut_4b_sq;
+
+			for (int b = a+1; b < nf; b++)
+			{
+				int    jb = forward[b].second;
+				double bx = x[jb][0] - x[ja][0];
+				double by = x[jb][1] - x[ja][1];
+				double bz = x[jb][2] - x[ja][2];
+				double rab_sq = bx*bx + by*by + bz*bz;
+
+				if (rab_sq < cut_3b_sq)
+				{
+					adj_3b[(size_t)a*nword + b/64] |= 1ULL << (b%64);
+					adj_3b[(size_t)b*nword + a/64] |= 1ULL << (a%64);
+				}
+				if (rab_sq < cut_4b_sq)
+				{
+					adj_4b[(size_t)a*nword + b/64] |= 1ULL << (b%64);
+					adj_4b[(size_t)b*nword + a/64] |= 1ULL << (a%64);
+				}
+			}
+		}
+
+		// Step 3: triangles (i,a,b) and tetrahedra (i,a,b,c) with a < b < c in the ownership order.
+		// Each cluster is produced exactly once, by its atom with the lowest key.
+
+		for (int a = 0; a < nf; a++)
+		{
+			for (int b = a+1; b < nf; b++)
+			{
+				// Read bit b of row a: are a and b within the cutoff of each other?
+				bool edge_3b = (adj_3b[(size_t)a*nword + b/64] >> (b%64)) & 1ULL;
+				bool edge_4b = (adj_4b[(size_t)a*nword + b/64] >> (b%64)) & 1ULL;
+
+				// Triangle: all three pairs (i,a), (i,b), (a,b) within the padded 3-body cutoff
+				if (in_3b[a] && in_3b[b] && edge_3b)
+				{
+					tmp_3mer[0] = i;
+					tmp_3mer[1] = forward[a].second;
+					tmp_3mer[2] = forward[b].second;
+					neighborlist_3mers.push_back(tmp_3mer);
+				}
+
+				if (!do_4b || !(in_4b[a] && in_4b[b] && edge_4b))
+					continue;
+
+				// Fourth atoms: neighbors after b that are within the 4-body cutoff of both a and b
+				//
+				// One AND per 64 candidates gives the common neighbors of a and b. In the word that
+				// contains b, the bits up to and including b are masked off so that c > b. The set
+				// bits are read with count-trailing-zeros and cleared one at a time
+				// (bits &= bits - 1 clears the lowest set bit).
+
+				for (int w = b/64; w < nword; w++)
+				{
+					unsigned long long bits = adj_4b[(size_t)a*nword + w] & adj_4b[(size_t)b*nword + w];
+
+					if (w == b/64)
+						bits &= (b%64 == 63) ? 0ULL : (~0ULL << (b%64 + 1));
+
+					while (bits)
+					{
+						int c = w*64 + __builtin_ctzll(bits);
+						bits &= bits - 1;
+
+						// c is within the cutoff of a and of b (from the bitsets); it must also be within the cutoff
+						// of i
+						if (!in_4b[c])
+							continue;
+
+						tmp_4mer[0] = i;
+						tmp_4mer[1] = forward[a].second;
+						tmp_4mer[2] = forward[b].second;
+						tmp_4mer[3] = forward[c].second;
+						neighborlist_4mers.push_back(tmp_4mer);
+					}
+				}
+			}
+		}
+	}
+
+	// The choice between this enumeration and build_mb_neighlists must be the same on every rank:
+	// mixing them double-counts or drops clusters that span rank boundaries
+
+	int any_self_image = 0;
+
+	MPI_Allreduce(&self_image, &any_self_image, 1, MPI_INT, MPI_MAX, world);
+
+	if (any_self_image)
+	{
+		neighborlist_3mers.clear();
+		neighborlist_4mers.clear();
+
+		if ((comm->me == 0) && !path_warned_self_image)
+			std::cout << "chimesFF: pathchimes cluster lists fall back to the default loops (box smaller than twice the padded many-body cutoff)" << std::endl;
+
+		path_warned_self_image = true;
+
+		return false;
+	}
+
+	return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pair registry
+// ---------------------------------------------------------------------------------------------
+// A pair that occurs in 100 clusters gets one index, one distance, one pair vector and one
+// entry in the basis cache. The registry is the map from (atom, atom) to that index.
+void PairCHIMES::build_path_pair_registry()
+{
+	// Give every distinct atom pair of the 3- and 4-body neighbor lists an index, and record for each
+	// cluster slot its pair index and whether the slot runs against the stored (i < j) direction.
+	// Called whenever the many-body neighbor lists are rebuilt.
+	//
+	// Stored value for a slot: 2*(pair index) + direction bit. The pair index addresses the pair
+	// cache and the arrays path_pair_i/j/r/dr. The direction bit is 1 if the slot's atoms
+	// (u,v) are stored as (v,u); the tree-sweep path uses it for the sign of the force. The
+	// reuse kernels use only the pair index (">> 1") because they convert dE/dr to forces per
+	// stored pair.
+
+	path_pair_i.clear();
+	path_pair_j.clear();
+	path_3mer_pair_idx.resize(3*neighborlist_3mers.size());
+	path_4mer_pair_idx.resize(6*neighborlist_4mers.size());
+
+	// The pairs are looked up in a flat open-addressing hash table (linear probing, power-of-two
+	// size, grown at half load) rather than a node-based map, which allocates per entry
+
+	// nall = owned plus ghost atoms; i*nall + j (i < j) is a unique non-negative key for a pair.
+	// The initial capacity is a power of two and at least 8 slots per atom.
+	long long nall     = atom->nlocal + atom->nghost;
+	size_t    capacity = 1024;
+
+	while (capacity < 8 * (size_t)nall)
+		capacity <<= 1;
+
+	path_registry_keys.assign(capacity, -1);
+	path_registry_vals.resize(capacity);
+
+	// Position of a key in the table: its own slot if present, otherwise the first empty slot
+	// of its probe sequence. Empty slots hold -1; keys are non-negative.
+
+	auto table_slot = [&](long long key) -> size_t
+	{
+		// Fibonacci hash of the key, reduced to the table size with a bit mask (capacity is a power
+		// of two). On a collision, try the next slot (linear probing).
+		size_t h = (size_t)((unsigned long long)key * 0x9E3779B97F4A7C15ULL) & (capacity - 1);
+
+		while ((path_registry_keys[h] >= 0) && (path_registry_keys[h] != key))
+			h = (h + 1) & (capacity - 1);
+
+		return h;
+	};
+
+	// Double the table and insert the existing entries again
+
+	auto grow_table = [&]()
+	{
+		std::vector<long long> old_keys(path_registry_keys);
+		std::vector<int>       old_vals(path_registry_vals);
+
+		capacity <<= 1;
+
+		path_registry_keys.assign(capacity, -1);
+		path_registry_vals.resize(capacity);
+
+		for (size_t t = 0; t < old_keys.size(); t++)
+		{
+			if (old_keys[t] < 0)
+				continue;
+
+			size_t h = table_slot(old_keys[t]);
+
+			path_registry_keys[h] = old_keys[t];
+			path_registry_vals[h] = old_vals[t];
+		}
+	};
+
+	// Index of the pair (u,v), which is created if the pair is new. Local atom indices
+	// (owned and ghost) identify the pair; they are valid until the next reneighboring, which
+	// is when this function runs again.
+
+	auto register_pair = [&](int u, int v) -> int
+	{
+		int       i   = (u < v) ? u : v;
+		int       j   = (u < v) ? v : u;
+		long long key = (long long)i*nall + j;
+		size_t    h   = table_slot(key);
+		int       idx;
+
+		if (path_registry_keys[h] == key)
+			idx = path_registry_vals[h];
+		else
+		{
+			idx = path_pair_i.size();
+
+			path_registry_keys[h] = key;
+			path_registry_vals[h] = idx;
+			path_pair_i.push_back(i);
+			path_pair_j.push_back(j);
+
+			if (2 * path_pair_i.size() > capacity)
+				grow_table();
+		}
+
+		// Pack the pair index and the direction bit into one integer
+		return 2*idx + ((u < v) ? 0 : 1);
+	};
+
+	for (int c = 0; c < neighborlist_3mers.size(); c++)
+	{
+		const std::vector<int> & atoms = neighborlist_3mers[c];
+
+		path_3mer_pair_idx[3*c+0] = register_pair(atoms[0], atoms[1]);	// ij
+		path_3mer_pair_idx[3*c+1] = register_pair(atoms[0], atoms[2]);	// ik
+		path_3mer_pair_idx[3*c+2] = register_pair(atoms[1], atoms[2]);	// jk
+	}
+
+	for (int c = 0; c < neighborlist_4mers.size(); c++)
+	{
+		const std::vector<int> & atoms = neighborlist_4mers[c];
+
+		path_4mer_pair_idx[6*c+0] = register_pair(atoms[0], atoms[1]);	// ij
+		path_4mer_pair_idx[6*c+1] = register_pair(atoms[0], atoms[2]);	// ik
+		path_4mer_pair_idx[6*c+2] = register_pair(atoms[0], atoms[3]);	// il
+		path_4mer_pair_idx[6*c+3] = register_pair(atoms[1], atoms[2]);	// jk
+		path_4mer_pair_idx[6*c+4] = register_pair(atoms[1], atoms[3]);	// jl
+		path_4mer_pair_idx[6*c+5] = register_pair(atoms[2], atoms[3]);	// kl
+	}
+
+	// Per-pair distance and distance vector (filled every step in compute()) and the polynomial
+	// cache of the calculator, all sized for the new number of pairs
+
+	path_pair_r .resize(path_pair_i.size());
+	path_pair_dr.resize(CHDIM*path_pair_i.size());
+
+	chimes_calculator.path_resize_cache(path_pair_i.size());
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1- and 2-body terms
+// ---------------------------------------------------------------------------------------------
+void PairCHIMES::compute_path_2B()
+{
+	// 1- and 2-body forces, energy and virial. The pairs are those of the 2-body loop of compute():
+	// i local, tag[j] > tag[i]. Pairs of one pair type are collected and evaluated path_lanes at a
+	// time by chimesFF::path_compute_2B_batch, which returns the energy and dE/dr of each pair;
+	// forces and stress follow from dE/dr and the pair vector, as in chimesFF::compute_2B. Pairs in
+	// the penalty region or below the inner cutoff go to compute_2B one at a time.
+
+	const int lanes    = chimesFF::path_lanes;
+	const int natmtyps = chimes_calculator.natmtyps;
+
+	double **x    = atom->x;
+	double **f    = atom->f;
+	int     *type = atom->type;
+	tagint  *tag  = atom->tag;
+
+	int   inum       = list->inum;
+	int  *ilist      = list->ilist;
+	int  *numneigh   = list->numneigh;
+	int **firstneigh = list->firstneigh;
+
+	// Per-atom energy or virial tallies need one ev_tally_mb call per pair; otherwise the summed
+	// energy and virial are tallied once at the end
+
+	const bool per_pair_tally = evflag && (eflag_atom || vflag_atom);
+	const bool need_stress    = evflag && vflag_either;
+
+	std::vector<double> stensor(6);
+	int    atmidxlst[6][2] = {{0,0},{0,0},{0,0},{0,0},{0,0},{0,0}};
+	// Work variables. stensor/atmidxlst are the arguments of ev_tally_mb; the *_sum variables
+	// collect energy and virial when no per-atom tally is requested.
+	double energy_1b_sum = 0.0;
+	double energy_sum    = 0.0;
+	double stress_sum[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+	double batch_energy[chimesFF::path_lanes];
+	double batch_deriv[chimesFF::path_lanes];
+
+	chimes2BTmp chimes_2btmp(chimes_calculator.poly_orders[0]);
+
+	const int npairtyps = path_2b_batch_count.size();
+
+	for (int p = 0; p < npairtyps; p++)
+		path_2b_batch_count[p] = 0;
+
+	// Evaluate the waiting pairs of pair type p (at most "lanes") and apply their forces and
+	// tallies. Called when a buffer is full and once per pair type at the end.
+
+	auto sweep_batch = [&](int p)
+	{
+		const int     npairs = path_2b_batch_count[p];
+		const int    *atoms  = &path_2b_batch_atoms[p*lanes*2];
+		const double *r      = &path_2b_batch_r[p*lanes];
+		const double *drs    = &path_2b_batch_dr[p*lanes*CHDIM];
+
+		chimes_calculator.path_compute_2B_batch(p, npairs, r, batch_energy, batch_deriv);
+
+		for (int w = 0; w < npairs; w++)
+		{
+			const int     i       = atoms[2*w];
+			const int     j       = atoms[2*w+1];
+			const double *dr      = &drs[CHDIM*w];
+			const double  fscalar = batch_deriv[w] / r[w];
+
+			// dr = x_j - x_i. The force on j is -dE/dr * dr/r and the force on i is the opposite.
+
+			for (int idx = 0; idx < CHDIM; idx++)
+			{
+				f[i][idx] += fscalar * dr[idx];
+				f[j][idx] -= fscalar * dr[idx];
+			}
+
+			if (!evflag)
+				continue;
+
+			// Virial contribution of the pair: -(dE/dr) dr_a dr_b / r, the same expression as in
+			// chimesFF::compute_2B
+
+			if (per_pair_tally)
+			{
+				std::fill(stensor.begin(), stensor.end(), 0.0);
+				path_add_virial(stensor.data(), fscalar, dr);
+
+				atmidxlst[0][0] = i;
+				atmidxlst[0][1] = j;
+
+				ev_tally_mb(2, 1, atmidxlst, batch_energy[w], stensor);
+			}
+			else
+			{
+				energy_sum += batch_energy[w];
+
+				if (need_stress)
+					path_add_virial(stress_sum, fscalar, dr);
+			}
+		}
+
+		path_2b_batch_count[p] = 0;
+	};
+
+	for (int ii = 0; ii < inum; ii++)
+	{
+		const int i     = ilist[ii];
+		const int ityp  = chimes_type[type[i]-1];
+
+		if (ityp < 0)
+			continue;
+
+		const tagint itag = tag[i];
+
+		// Single-atom energy
+
+		if (evflag)
+		{
+			double energy = 0.0;
+
+			chimes_calculator.compute_1B(ityp, energy);
+
+			if (per_pair_tally)
+			{
+				atmidxlst[0][0] = i;
+				ev_tally_mb(1, 0, atmidxlst, energy, stensor);
+			}
+			else
+				energy_1b_sum += energy;
+		}
+
+		const int   *jlist = firstneigh[i];
+		const int    jnum  = numneigh[i];
+		const double xi = x[i][0], yi = x[i][1], zi = x[i][2];
+		const int   *pair_type_i = &path_2b_pair_type[ityp*natmtyps];
+
+		for (int jj = 0; jj < jnum; jj++)
+		{
+			const int j = jlist[jj] & NEIGHMASK;
+
+			if (tag[j] <= itag)	// each pair once: a full neighbor list was requested
+				continue;
+
+			const int jtyp = chimes_type[type[j]-1];
+
+			if (jtyp < 0)
+				continue;
+
+			// p = ChIMES pair type of (i,j); it selects the cutoffs and the batch buffer
+			const int    p     = pair_type_i[jtyp];
+			const double outer = path_2b_outer[p];
+			const double dx    = x[j][0] - xi;
+			const double dy    = x[j][1] - yi;
+			const double dz    = x[j][2] - zi;
+			const double rsq   = dx*dx + dy*dy + dz*dz;
+
+			// Most neighbors are beyond the 2-body cutoff (the neighbor list is built for the
+			// largest cutoff plus skin); they are rejected before the square root is taken
+
+			if (rsq >= outer*outer*(1.0 + 1.0e-12))	// surely beyond the cutoff; the exact test follows
+				continue;
+
+			const double dist = sqrt(rsq);
+
+			if (dist >= outer)
+				continue;
+
+			// Above batch_min (with a small margin) the pair has no penalty term and the normal
+			// polynomial form, so it can wait in the batch buffer of its pair type
+
+			if (dist > path_2b_batch_min[p] + 1.0e-9)
+			{
+				const int w = path_2b_batch_count[p]++;
+
+				path_2b_batch_atoms[(p*lanes + w)*2]         = i;
+				path_2b_batch_atoms[(p*lanes + w)*2 + 1]     = j;
+				path_2b_batch_r    [p*lanes + w]             = dist;
+				path_2b_batch_dr   [(p*lanes + w)*CHDIM]     = dx;
+				path_2b_batch_dr   [(p*lanes + w)*CHDIM + 1] = dy;
+				path_2b_batch_dr   [(p*lanes + w)*CHDIM + 2] = dz;
+
+				// Buffer full: evaluate these "lanes" pairs now
+				if (w + 1 == lanes)
+					sweep_batch(p);
+			}
+			else
+			{
+				// Penalty region or below the inner cutoff: compute_2B (updates badness, prints its warnings)
+
+				double energy = 0.0;
+
+				dr[0] = dx;
+				dr[1] = dy;
+				dr[2] = dz;
+
+				typ_idxs_2b[0] = ityp;
+				typ_idxs_2b[1] = jtyp;
+
+				std::fill(force_2b.begin(), force_2b.end(), 0.0);
+				std::fill(stensor.begin(), stensor.end(), 0.0);
+
+				chimes_calculator.compute_2B(dist, dr, typ_idxs_2b, force_2b, stensor, energy, chimes_2btmp);
+
+				for (int idx = 0; idx < CHDIM; idx++)
+				{
+					f[i][idx] += force_2b[0*CHDIM+idx];
+					f[j][idx] += force_2b[1*CHDIM+idx];
+				}
+
+				atmidxlst[0][0] = i;
+				atmidxlst[0][1] = j;
+
+				if (evflag)
+					ev_tally_mb(2, 1, atmidxlst, energy, stensor);
+			}
+		}
+	}
+
+	// Partly filled buffers
+
+	for (int p = 0; p < npairtyps; p++)
+		if (path_2b_batch_count[p] > 0)
+			sweep_batch(p);
+
+	// Global-only tallies: one call each for the summed 1-body energy and the summed 2-body energy
+	// and virial (atmidxlst is not used)
+
+	if (evflag && !per_pair_tally)
+	{
+		atmidxlst[0][0] = 0;
+		atmidxlst[0][1] = 0;
+
+		std::fill(stensor.begin(), stensor.end(), 0.0);
+
+		ev_tally_mb(1, 0, atmidxlst, energy_1b_sum, stensor);
+
+		for (int k = 0; k < 6; k++)
+			stensor[k] = stress_sum[k];
+
+		ev_tally_mb(2, 1, atmidxlst, energy_sum, stensor);
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3-body term by pair-level reuse
+// ---------------------------------------------------------------------------------------------
+void PairCHIMES::build_path_3B_order()
+{
+	// Cluster key and slot pair indices of every triangle for chimesFF::path_compute_3B_reuse, in
+	// list order. The kernel rebuilds its pair matrices when the (i,j) pair or the key changes, so in
+	// a model with several atom types the triangles of each run of equal (i,j) are grouped by the
+	// type of k. Called when the lists are rebuilt.
+
+	const int ntriangles = neighborlist_3mers.size();
+	const int natmtyps   = chimes_calculator.natmtyps;
+	int      *type       = atom->type;
+
+	path_3b_keys .resize(ntriangles);
+	path_3b_pairs.resize(3*(size_t)ntriangles);
+
+	if (natmtyps == 1)
+	{
+		// One cluster type: list order as it is
+
+		path_3b_keys.assign(ntriangles, 0);
+
+		// ">> 1" drops the direction bit and leaves the pair index
+		for (size_t s = 0; s < 3*(size_t)ntriangles; s++)
+			path_3b_pairs[s] = path_3mer_pair_idx[s] >> 1;
+
+		return;
+	}
+
+	// Several atom types. The list is already grouped by (i,j): the list builders emit all
+	// triangles of a pair consecutively. Within each (i,j) run the triangles are copied once per
+	// type of atom k, which makes the triangles of one key consecutive without a sort.
+
+	int typ_idxs[3];
+	int run_begin = 0;
+	int dest      = 0;
+
+	while (run_begin < ntriangles)
+	{
+		// Slot 0 holds 2*(pair index of ij) + direction, the same for the whole run
+
+		int run_end = run_begin + 1;
+
+		while ((run_end < ntriangles) && (path_3mer_pair_idx[3*run_end] == path_3mer_pair_idx[3*run_begin]))
+			run_end++;
+
+		for (int ktyp = 0; ktyp < natmtyps; ktyp++)
+		{
+			for (int c = run_begin; c < run_end; c++)
+			{
+				const int *atoms = neighborlist_3mers[c].data();
+
+				if (chimes_type[type[atoms[2]]-1] != ktyp)
+					continue;
+
+				for (int a = 0; a < 3; a++)
+					typ_idxs[a] = chimes_type[type[atoms[a]]-1];
+
+				path_3b_keys[dest] = chimes_calculator.path_cluster_key(3, typ_idxs);
+
+				for (int s = 0; s < 3; s++)
+					path_3b_pairs[3*(size_t)dest + s] = path_3mer_pair_idx[3*c + s] >> 1;
+
+				dest++;
+			}
+		}
+
+		run_begin = run_end;
+	}
+
+	path_3b_keys .resize(dest);	// equal to ntriangles unless an atom has no ChIMES type
+	path_3b_pairs.resize(3*(size_t)dest);
+}
+
+void PairCHIMES::compute_path_3B_reuse()
+{
+	// 3-body forces, energy and virial by pair-level reuse (chimesFF::path_compute_3B_reuse), with
+	// the triangles as prepared by build_path_3B_order. dE/dr is accumulated per pair and turned
+	// into forces and virial once per pair. Only global energy and virial tallies are made; see
+	// compute() for the per-atom case.
+
+	// dE/dr of every registered pair, summed over all triangles that contain the pair
+
+	path_pair_deriv.assign(path_pair_i.size(), 0.0);
+
+	double energy = 0.0;
+
+	chimes_calculator.path_compute_3B_reuse(path_3b_keys.size(), path_3b_keys.data(), path_3b_pairs.data(), path_pair_deriv.data(), energy);
+
+	double stress[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+
+	path_apply_pair_deriv(stress);
+
+	// One tally call with the summed energy and virial. ev_tally_mb uses the atom list only for
+	// per-atom tallies, which are not requested on the steps that reach this function, so the
+	// atoms of the first triangle are passed as a valid placeholder.
+
+	if (evflag && !neighborlist_3mers.empty())
+	{
+		int        atmidxlst[6][2] = {{0,0},{0,0},{0,0},{0,0},{0,0},{0,0}};
+		const int *atoms = neighborlist_3mers[0].data();
+
+		atmidxlst[0][0] = atoms[0];
+		atmidxlst[0][1] = atoms[1];
+		atmidxlst[1][0] = atoms[0];
+		atmidxlst[1][1] = atoms[2];
+		atmidxlst[2][0] = atoms[1];
+		atmidxlst[2][1] = atoms[2];
+
+		std::vector<double> stensor(stress, stress + 6);
+
+		ev_tally_mb(3, 3, atmidxlst, energy, stensor);
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// Forces and virial from dE/dr accumulated per pair (used by both reuse kernels)
+// ---------------------------------------------------------------------------------------------
+void PairCHIMES::path_apply_pair_deriv(double *stress)
+{
+	// path_pair_deriv[p] holds dE/dr of registered pair p, summed over all clusters that contain
+	// the pair. One force update per pair instead of one per pair per cluster. dr is the stored
+	// vector from path_pair_i to path_pair_j, so no direction bit is needed here. Pairs that
+	// received nothing (beyond the cutoffs) are skipped. The virial is added to stress[0..5].
+
+	double **f = atom->f;
+
+	const int npairs_registered = path_pair_i.size();
+
+	for (int p = 0; p < npairs_registered; p++)
+	{
+		double deriv = path_pair_deriv[p];
+
+		if (deriv == 0.0)
+			continue;
+
+		int     i       = path_pair_i[p];
+		int     j       = path_pair_j[p];
+		double *dr      = &path_pair_dr[CHDIM*p];
+		double  fscalar = deriv / path_pair_r[p];
+
+		for (int idx = 0; idx < CHDIM; idx++)
+		{
+			f[i][idx] += fscalar * dr[idx];
+			f[j][idx] -= fscalar * dr[idx];
+		}
+
+		path_add_virial(stress, fscalar, dr);
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3- or 4-body term by the tree sweep (fallback of the reuse kernels, and the path used on
+// steps with per-atom tallies)
+// ---------------------------------------------------------------------------------------------
+void PairCHIMES::compute_path(int nbody)
+{
+	// 3- or 4-body forces, energy and virial from the pair cache. Each cluster returns its energy and
+	// dE/dr for every slot; the forces and stress of a slot follow from dE/dr and the pair vector,
+	// as in chimesFF::compute_3B/compute_4B.
+
+	const int   npairs         = (nbody == 3) ? 3 : 6;
+	const int (*slot_atoms)[2] = (nbody == 3) ? chimes_path_slot_atoms_3b : chimes_path_slot_atoms_4b;
+
+	const std::vector<std::vector<int> > & clusters         = (nbody == 3) ? neighborlist_3mers : neighborlist_4mers;
+	const int                            * cluster_pair_idx = (nbody == 3) ? path_3mer_pair_idx.data() : path_4mer_pair_idx.data();
+
+	double **f    = atom->f;
+	int     *type = atom->type;
+
+	// Per-atom energy or virial tallies need one ev_tally_mb call per cluster; otherwise the summed
+	// energy and virial are tallied once at the end
+
+	bool per_cluster_tally = evflag && (eflag_atom || vflag_atom);
+
+	std::vector<double> stensor(6);
+	int    atmidxlst[6][2];
+	int    typ_idxs[4];
+	int    pair_idxs[6];
+	double deriv[6];
+	double energy;
+	double energy_sum = 0.0;
+	double stress_sum[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+
+	// Forces and stress of each slot of one evaluated cluster from its dE/dr, then the tallies
+
+	// c = index of the cluster in the neighbor list; deriv[s] = dE/dr of slot s
+	auto apply_cluster = [&](int c, double energy, const double *deriv)
+	{
+		const int *atoms = clusters[c].data();
+
+		double stress[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+
+		for (int s = 0; s < npairs; s++)
+		{
+			int     p       = cluster_pair_idx[npairs*c + s] >> 1;
+			double  sign    = (cluster_pair_idx[npairs*c + s] & 1) ? -1.0 : 1.0;	// slot runs against the stored direction
+			double *dr      = &path_pair_dr[CHDIM*p];
+			double  fscalar = deriv[s] / path_pair_r[p];
+			int     u       = atoms[slot_atoms[s][0]];
+			int     v       = atoms[slot_atoms[s][1]];
+
+			// dr is stored from the lower to the higher local index; sign turns it into the
+			// vector from u to v. The stress is quadratic in dr and needs no sign.
+
+			for (int idx = 0; idx < CHDIM; idx++)
+			{
+				f[u][idx] += sign * fscalar * dr[idx];
+				f[v][idx] -= sign * fscalar * dr[idx];
+			}
+
+			path_add_virial(stress, fscalar, dr);
+		}
+
+		if (per_cluster_tally)
+		{
+			for (int s = 0; s < npairs; s++)
+			{
+				atmidxlst[s][0] = atoms[slot_atoms[s][0]];
+				atmidxlst[s][1] = atoms[slot_atoms[s][1]];
+			}
+
+			for (int k = 0; k < 6; k++)
+				stensor[k] = stress[k];
+
+			ev_tally_mb(nbody, npairs, atmidxlst, energy, stensor);
+		}
+		else
+		{
+			energy_sum += energy;
+
+			for (int k = 0; k < 6; k++)
+				stress_sum[k] += stress[k];
+		}
+	};
+
+	if (path_simd)
+	{
+		// Active clusters are collected per cluster key and swept path_lanes at a time
+
+		const int lanes = chimesFF::path_lanes;
+		const int nkeys = chimes_calculator.path_ncluster_keys(nbody);
+
+		if (path_batches.size() < nkeys)
+			path_batches.resize(nkeys);
+
+		for (int k = 0; k < nkeys; k++)
+			path_batches[k].clear();
+
+		int    batch_pair_idxs[chimesFF::path_lanes * 6];
+		double batch_energy[chimesFF::path_lanes];
+		double batch_deriv[chimesFF::path_lanes * 6];
+
+		// Evaluate the waiting clusters of one key (at most "lanes") in one tree sweep, then
+		// apply forces and tallies cluster by cluster
+
+		auto sweep_batch = [&](int key)
+		{
+			std::vector<int> & batch = path_batches[key];
+			int nclusters = batch.size();
+
+			for (int w = 0; w < nclusters; w++)
+				for (int s = 0; s < npairs; s++)
+					batch_pair_idxs[w*npairs + s] = cluster_pair_idx[npairs*batch[w] + s] >> 1;
+
+			chimes_calculator.path_compute_batch(nbody, key, batch_pair_idxs, nclusters, batch_energy, batch_deriv);
+
+			for (int w = 0; w < nclusters; w++)
+				apply_cluster(batch[w], batch_energy[w], &batch_deriv[w*npairs]);
+
+			batch.clear();
+		};
+
+		for (int c = 0; c < clusters.size(); c++)
+		{
+			const int *atoms = clusters[c].data();
+
+			for (int a = 0; a < nbody; a++)
+				typ_idxs[a] = chimes_type[type[atoms[a]]-1];
+
+			for (int s = 0; s < npairs; s++)
+				pair_idxs[s] = cluster_pair_idx[npairs*c + s] >> 1;
+
+			int key = chimes_calculator.path_cluster_key(nbody, typ_idxs);
+
+			// Clusters with a pair beyond its cutoff are dropped here, so every lane of a batch
+			// holds a cluster that interacts
+
+			if (!chimes_calculator.path_cluster_active(nbody, key, pair_idxs))
+				continue;
+
+			path_batches[key].push_back(c);
+
+			// A full batch of this cluster type: sweep it now
+			if (path_batches[key].size() == lanes)
+				sweep_batch(key);
+		}
+
+		// Remaining partly filled batches, one per cluster type
+		for (int k = 0; k < nkeys; k++)
+			if (!path_batches[k].empty())
+				sweep_batch(k);
+	}
+	else
+	{
+		// "nosimd": one scalar tree sweep per cluster; returns false for an inactive cluster
+
+		for (int c = 0; c < clusters.size(); c++)
+		{
+			const int *atoms = clusters[c].data();
+
+			for (int a = 0; a < nbody; a++)
+				typ_idxs[a] = chimes_type[type[atoms[a]]-1];
+
+			for (int s = 0; s < npairs; s++)
+				pair_idxs[s] = cluster_pair_idx[npairs*c + s] >> 1;
+
+			int key = chimes_calculator.path_cluster_key(nbody, typ_idxs);
+
+			if (chimes_calculator.path_compute_cluster(nbody, key, pair_idxs, energy, deriv))
+				apply_cluster(c, energy, deriv);
+		}
+	}
+
+	// Global-only tallies: one call carries the summed energy and virial (atmidxlst is not used)
+
+	if (evflag && !per_cluster_tally && !clusters.empty())
+	{
+		const int *atoms = clusters[0].data();
+
+		for (int s = 0; s < npairs; s++)
+		{
+			atmidxlst[s][0] = atoms[slot_atoms[s][0]];
+			atmidxlst[s][1] = atoms[slot_atoms[s][1]];
+		}
+
+		for (int k = 0; k < 6; k++)
+			stensor[k] = stress_sum[k];
+
+		ev_tally_mb(nbody, npairs, atmidxlst, energy_sum, stensor);
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4-body term by hierarchical reuse
+// ---------------------------------------------------------------------------------------------
+void PairCHIMES::compute_path_4B_reuse()
+{
+	// 4-body forces, energy and virial by hierarchical reuse (chimesFF::path_compute_4B_reuse).
+	// Active clusters are grouped by type key in list order, so the (i,j) and (i,j,k) runs of each
+	// key stay contiguous; dE/dr is accumulated per pair and turned into forces and virial once per
+	// pair. Only global energy and virial tallies are made; see compute() for the per-atom case.
+
+	int *type = atom->type;
+
+	const int nkeys = chimes_calculator.path_ncluster_keys(4);
+
+	path_pair_deriv.assign(path_pair_i.size(), 0.0);
+
+	if (path_batches.size() < nkeys)
+		path_batches.resize(nkeys);
+
+	for (int k = 0; k < nkeys; k++)
+		path_batches[k].clear();
+
+	int typ_idxs[4];
+	int pair_idxs[6];
+
+	// Step 1: keep the tetrahedra whose six pairs are all inside their cutoffs, one list per
+	// type key. The neighbor list is ordered by (i, j, k, l), and appending in list order keeps
+	// that order inside each key, which is the order the kernel needs to find its runs.
+
+	for (int c = 0; c < neighborlist_4mers.size(); c++)
+	{
+		const int *atoms = neighborlist_4mers[c].data();
+
+		for (int a = 0; a < 4; a++)
+			typ_idxs[a] = chimes_type[type[atoms[a]]-1];
+
+		for (int s = 0; s < 6; s++)
+			pair_idxs[s] = path_4mer_pair_idx[6*c + s] >> 1;
+
+		int key = chimes_calculator.path_cluster_key(4, typ_idxs);
+
+		if (chimes_calculator.path_cluster_active(4, key, pair_idxs))
+			path_batches[key].push_back(c);
+	}
+
+	double energy = 0.0;
+
+	for (int key = 0; key < nkeys; key++)
+	{
+		const std::vector<int> & clusters  = path_batches[key];
+		const int                nclusters = clusters.size();
+
+		if (nclusters == 0)
+			continue;
+
+		// Step 2: flat arrays of the atoms and pair indices of this key's tetrahedra, then one
+		// kernel call for the key. The kernel adds to energy and to path_pair_deriv.
+
+		path_4b_atoms    .resize(4*nclusters);
+		path_4b_pair_idxs.resize(6*nclusters);
+
+		for (int w = 0; w < nclusters; w++)
+		{
+			const int *atoms = neighborlist_4mers[clusters[w]].data();
+
+			for (int a = 0; a < 4; a++)
+				path_4b_atoms[4*w + a] = atoms[a];
+
+			for (int s = 0; s < 6; s++)
+				path_4b_pair_idxs[6*w + s] = path_4mer_pair_idx[6*clusters[w] + s] >> 1;
+		}
+
+		chimes_calculator.path_compute_4B_reuse(key, nclusters, path_4b_atoms.data(), path_4b_pair_idxs.data(), path_pair_deriv.data(), energy);
+	}
+
+	// Step 3: forces and virial, once per pair, from the accumulated dE/dr
+
+	double stress[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+
+	path_apply_pair_deriv(stress);
+
+	// One tally call with the summed energy and virial (atom list is a placeholder, as in
+	// compute_path_3B_reuse)
+
+	if (evflag && !neighborlist_4mers.empty())
+	{
+		int        atmidxlst[6][2];
+		const int *atoms = neighborlist_4mers[0].data();
+
+		for (int s = 0; s < 6; s++)
+		{
+			atmidxlst[s][0] = atoms[chimes_path_slot_atoms_4b[s][0]];
+			atmidxlst[s][1] = atoms[chimes_path_slot_atoms_4b[s][1]];
+		}
+
+		std::vector<double> stensor(stress, stress + 6);
+
+		ev_tally_mb(4, 6, atmidxlst, energy, stensor);
+	}
+}
+
+#endif
 
 void PairCHIMES::set_chimes_type()
 {
